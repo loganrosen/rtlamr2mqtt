@@ -1,6 +1,6 @@
 ---
 name: rtlamr2mqtt
-version: 2026.11.8
+version: 2026.11.8.1
 slug: rtlamr2mqtt
 panel_icon: mdi:gauge
 description: RTLAMR to MQTT Bridge
@@ -18,7 +18,6 @@ hassio_api: true
 arch:
   - amd64
   - aarch64
-image: "allangood/rtlamr2mqtt"
 services:
   - mqtt:need
 options:
