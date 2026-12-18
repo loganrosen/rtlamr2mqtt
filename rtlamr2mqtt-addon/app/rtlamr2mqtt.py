@@ -63,6 +63,12 @@ def load_and_validate_config():
     setup_logging(config['general']['verbosity'])
     logger.info('Starting rtlamr2mqtt %s', i.version())
     logger.info(msg)
+    if config['general']['listen_mode']:
+        logger.warning(
+            'LISTEN MODE ACTIVE — no meter filtering, no MQTT publishing. '
+            'Check logs for "New meter" lines to discover your meter ID, '
+            'then configure it and disable listen_mode.'
+        )
     return config
 
 
@@ -71,16 +77,24 @@ async def main():
     config = load_and_validate_config()
 
     shutdown_event = asyncio.Event()
-    reading_queue = asyncio.Queue(maxsize=100)
+    listen_mode = config['general']['listen_mode']
+    reading_queue = None if listen_mode else asyncio.Queue(maxsize=100)
 
-    # Signal handlers
-    loop = asyncio.get_event_loop()
+    # Signal handlers. Tasks also set shutdown_event when they give up, so
+    # remember whether the shutdown was actually requested to pick the exit code.
+    stop_requested = asyncio.Event()
+
+    def request_stop():
+        stop_requested.set()
+        shutdown_event.set()
+
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, shutdown_event.set)
+        loop.add_signal_handler(sig, request_stop)
 
     # Determine if rtl_tcp is remote
     rtltcp_host = config['general']['rtltcp_host']
-    is_remote = rtltcp_host.split(':')[0] not in ['127.0.0.1', 'localhost']
+    is_remote = not cnf.is_local_rtltcp_host(rtltcp_host)
 
     # USB setup (sync, before async work)
     if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
@@ -110,11 +124,11 @@ async def main():
     rtlamr_cmd = [rtlamr_bin] + rtlamr_args
 
     # USB reset callback for rtl_tcp retries (only when not using mock or remote)
-    def reset_usb():
+    async def reset_usb():
         if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
             device_index = config['general']['device_id']
             logger.info('Resetting USB device at index %d before retry', device_index)
-            usbutil.reset_usb_device(device_index)
+            await usbutil.reset_usb_device(device_index)
 
     # Create managed processes
     rtltcp_proc = ManagedProcess(
@@ -123,32 +137,44 @@ async def main():
         ready_pattern='listening...',
         ready_timeout=30.0,
         on_retry=reset_usb if not is_remote else None,
+        drain_output=True,
+        shutdown_event=shutdown_event,
+        # After rtlamr disconnects, rtl_tcp can take ~5s to tear the session
+        # down (a 5s worker timeout) before a SIGTERM makes it exit. Stopping
+        # both can take ~21s at worst, hence the 30s stop grace in config.yaml
+        # and the README's Docker examples.
+        stop_timeout=7.0,
     )
 
     rtlamr_proc = ManagedProcess(
         name='rtlamr',
         command=rtlamr_cmd,
-        ready_pattern='GainCount:',
+        ready_pattern='GainCount',
         ready_timeout=30.0,
+        shutdown_event=shutdown_event,
     )
 
     # Start rtl_tcp if local
     if not is_remote:
         if not await rtltcp_proc.start_with_retry():
+            if shutdown_event.is_set():
+                return
             logger.critical('Failed to start rtl_tcp')
             sys.exit(1)
 
     # Tickle rtl_tcp to wake it up
-    usbutil.tickle_rtl_tcp(rtltcp_host)
+    await usbutil.tickle_rtl_tcp(rtltcp_host)
 
     # Start rtlamr
     if not await rtlamr_proc.start_with_retry():
-        logger.critical('Failed to start rtlamr')
         if not is_remote:
             await rtltcp_proc.stop()
+        if shutdown_event.is_set():
+            return
+        logger.critical('Failed to start rtlamr')
         sys.exit(1)
 
-    # Create reader and publisher
+    # Create reader (and publisher when not in listen mode)
     reader = MeterReader(
         config=config,
         rtlamr=rtlamr_proc,
@@ -158,27 +184,34 @@ async def main():
         is_remote=is_remote,
     )
 
-    publisher = MQTTPublisher(
-        config=config,
-        reading_queue=reading_queue,
-        shutdown_event=shutdown_event,
-    )
-
-    # Run reader and publisher concurrently
     try:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(reader.run())
-            tg.create_task(publisher.run())
+        if listen_mode:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(reader.run())
+        else:
+            publisher = MQTTPublisher(
+                config=config,
+                reading_queue=reading_queue,
+                shutdown_event=shutdown_event,
+            )
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(reader.run())
+                tg.create_task(publisher.run())
     except* Exception as eg:
         for exc in eg.exceptions:
             if not isinstance(exc, asyncio.CancelledError):
-                logger.error('Task error: %s', exc)
+                logger.error('Task error: %s', exc, exc_info=exc)
 
     # Cleanup
     logger.info('Shutting down...')
     await rtlamr_proc.stop()
     if not is_remote:
         await rtltcp_proc.stop()
+
+    # A non-zero exit lets Docker's restart policy / the HA watchdog bring us back
+    if not stop_requested.is_set():
+        logger.critical('Exiting after an unrecoverable error')
+        sys.exit(1)
     logger.info('Goodbye!')
 
 

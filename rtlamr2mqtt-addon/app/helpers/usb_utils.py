@@ -2,14 +2,15 @@
 Helper functions for USB handling
 """
 
+import asyncio
 import os
 import re
-import socket
 import logging
 from random import randrange
 from struct import pack
-from time import sleep
 import usb.core
+
+from helpers.config import split_rtltcp_host
 
 logger = logging.getLogger('rtlamr2mqtt')
 
@@ -55,12 +56,22 @@ def get_device_by_index(index):
     return None
 
 
-def reset_usb_device(device_index):
+async def reset_usb_device(device_index, retries=4, retry_delay=0.5):
     """
     Reset the USB device at the given index.
+    The device can momentarily drop out of USB enumeration right after the
+    previous rtl_tcp process is killed, so the lookup is retried briefly
+    before giving up.
     Returns True if reset was successful, False otherwise.
     """
-    device = get_device_by_index(device_index)
+    device = None
+    for attempt in range(retries):
+        device = get_device_by_index(device_index)
+        if device is not None:
+            break
+        if attempt < retries - 1:
+            await asyncio.sleep(retry_delay)
+
     if device is None:
         logger.warning('No RTL-SDR device found at index %d', device_index)
         return False
@@ -73,7 +84,7 @@ def reset_usb_device(device_index):
         return False
 
 
-def tickle_rtl_tcp(remote_server):
+async def tickle_rtl_tcp(remote_server):
     """
     Connect to rtl_tcp and change some tuner settings. This has proven to
     reset some receivers that are blocked and producing errors.
@@ -81,18 +92,26 @@ def tickle_rtl_tcp(remote_server):
     SET_FREQUENCY = 0x01
     SET_SAMPLERATE = 0x02
 
-    parts = remote_server.split(':', 1)
-    remote_host = parts[0]
-    remote_port = int(parts[1]) if len(parts) > 1 else 1234
+    remote_host, port = split_rtltcp_host(remote_server)
+    remote_port = int(port) if port else 1234
 
-    conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    conn.settimeout(5)
-    send_cmd = lambda c, command, parameter: c.send(pack(">BI", int(command), int(parameter)))
+    writer = None
     try:
-        conn.connect((remote_host, remote_port))
-        send_cmd(conn, SET_FREQUENCY, 88e6 + randrange(0, 20) * 1e6)
-        sleep(0.2)
-        send_cmd(conn, SET_SAMPLERATE, 2048000)
-    except socket.error as err:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(remote_host, remote_port),
+            timeout=5.0,
+        )
+        writer.write(pack(">BI", SET_FREQUENCY, int(88e6 + randrange(0, 20) * 1e6)))
+        await writer.drain()
+        await asyncio.sleep(0.2)
+        writer.write(pack(">BI", SET_SAMPLERATE, 2048000))
+        await writer.drain()
+    except (OSError, asyncio.TimeoutError) as err:
         logger.debug('Could not tickle rtl_tcp at %s: %s', remote_server, err)
-    conn.close()
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass

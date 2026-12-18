@@ -7,6 +7,22 @@ import requests
 from json import load
 from yaml import safe_load
 
+# rtltcp_host values that mean "run rtl_tcp locally and manage its dongle"
+LOCAL_RTLTCP_HOSTS = ('127.0.0.1', 'localhost')
+
+
+def split_rtltcp_host(rtltcp_host):
+    """
+    Split rtltcp_host ('host' or 'host:port') into (host, port).
+    port is None when not given; rtl_tcp then uses its default, 1234.
+    """
+    host, _, port = rtltcp_host.partition(':')
+    return host, port or None
+
+
+def is_local_rtltcp_host(rtltcp_host):
+    return split_rtltcp_host(rtltcp_host)[0] in LOCAL_RTLTCP_HOSTS
+
 
 def get_mqtt_info_from_supervisor(mqtt_config):
     """
@@ -72,19 +88,28 @@ def load_config(config_path=None):
     else:
         return ('error', 'Config file format not supported.', None)
 
-    if 'meters' not in config:
-        return ('error', 'No meters section found in config file.', None)
-
     # Parse sections with defaults
     general = config.get('general') or {}
     mqtt = config.get('mqtt') or {}
     custom_parameters = config.get('custom_parameters') or {}
 
     # General section
+    general['listen_mode'] = bool(general.get('listen_mode', False))
     general['sleep_for'] = int(general.get('sleep_for', 0))
+    general['watchdog_timeout'] = int(general.get('watchdog_timeout', 0))
     general['verbosity'] = str(general.get('verbosity', 'info'))
     general['device_id'] = int(general.get('device_id', 0))
     general['rtltcp_host'] = str(general.get('rtltcp_host', '127.0.0.1:1234'))
+
+    if general['watchdog_timeout'] < 0:
+        return ('error', 'watchdog_timeout must be 0 (disabled) or a positive number of seconds.',
+                None)
+
+    if not (config.get('meters') or []) and not general['listen_mode']:
+        return ('error', 'No meters configured. Add at least one meter or enable listen_mode to discover meter IDs.', None)
+
+    if general['listen_mode']:
+        general['sleep_for'] = 0
 
     # MQTT section
     mqtt['host'] = mqtt.get('host', None)
@@ -104,6 +129,7 @@ def load_config(config_path=None):
     mqtt['base_topic'] = str(mqtt.get('base_topic', 'rtlamr'))
     mqtt['ha_status_topic'] = str(mqtt.get('ha_status_topic', 'homeassistant/status'))
     mqtt['ha_autodiscovery_topic'] = mqtt.get('ha_autodiscovery_topic', 'homeassistant')
+    mqtt['discovery_interval'] = int(mqtt.get('discovery_interval', 300))
 
     # Custom parameters section (defaults like -s 2048000 and -unique=true
     # are applied in buildcmd.py only when not overridden here)
@@ -117,7 +143,7 @@ def load_config(config_path=None):
         'icon', 'device_class', 'state_class', 'expire_after',
         'force_update', 'manufacturer', 'model',
     ]
-    for m in config['meters']:
+    for m in config.get('meters') or []:
         m['state_class'] = m.get('state_class', 'total_increasing')
         meters[str(m['id'])] = {key: value for key, value in m.items() if key in meters_allowed_keys}
 

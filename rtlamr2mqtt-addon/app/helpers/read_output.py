@@ -23,8 +23,12 @@ def first_matching_key(dictionary, keys):
 def format_number(number, f):
     """
     Format a number according to a given format.
+    If the number has more digits than the format has '#' placeholders, the
+    integer part grows to fit, so the decimal places stay where they belong.
     """
-    return str(f.replace('#', '{}').format(*str(number).zfill(f.count('#'))))
+    digits = str(number).zfill(f.count('#'))
+    f = '#' * (len(digits) - f.count('#')) + f
+    return str(f.replace('#', '{}').format(*digits))
 
 
 def is_json(test_string):
@@ -64,7 +68,7 @@ def get_message_for_ids(rtlamr_output, meter_ids_list):
         return None
 
     meter_id = str(message[meter_id_key])
-    if meter_id not in meter_ids_list:
+    if meter_ids_list and meter_id not in meter_ids_list:
         return None
 
     message.pop(meter_id_key)
@@ -74,4 +78,9 @@ def get_message_for_ids(rtlamr_output, meter_ids_list):
         return None
 
     consumption = message.pop(consumption_key)
-    return {'meter_id': meter_id, 'consumption': int(consumption), 'message': message}
+    return {
+        'meter_id': meter_id,
+        'consumption': int(consumption),
+        'msg_type': json_output.get('Type', 'unknown'),
+        'message': message,
+    }
